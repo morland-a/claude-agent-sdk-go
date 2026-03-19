@@ -26,6 +26,8 @@ func main() {
 		runSessions()
 	case "stream":
 		runStream()
+	case "mcp":
+		runMCP()
 	default:
 		printUsage()
 		os.Exit(1)
@@ -39,10 +41,11 @@ Usage:
   go run main.go <command>
 
 Commands:
-  query     — Simple one-shot query (asks Claude a math question)
+  query     — Simple one-shot query (asks Claude about Go channels)
   chat      — Multi-turn interactive chat session
   sessions  — List recent Claude Code sessions
   stream    — Query with partial message streaming enabled
+  mcp       — MCP server demo using @modelcontextprotocol/server-filesystem
 `)
 }
 
@@ -323,6 +326,139 @@ func runStream() {
 			fmt.Println(strings.Repeat("─", 40))
 			fmt.Printf("Stream events received: %d\n", streamCount)
 			fmt.Printf("Turns: %d | Duration: %dms\n", m.NumTurns, m.DurationMs)
+		}
+	}
+
+	if err := <-errc; err != nil {
+		handleError(err)
+	}
+}
+
+// ─────────────────────────────────────────────
+// 5. MCP server demo
+// ─────────────────────────────────────────────
+
+// runMCP demonstrates using an external MCP server.
+// It spins up @modelcontextprotocol/server-filesystem via npx,
+// giving Claude access to read files in the current working directory.
+func runMCP() {
+	fmt.Println("═══════════════════════════════════════")
+	fmt.Println(" MCP Server Demo")
+	fmt.Println(" (using @modelcontextprotocol/server-filesystem)")
+	fmt.Println("═══════════════════════════════════════")
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	fmt.Printf("\n📁 Exposing directory to Claude via MCP: %s\n", cwd)
+	fmt.Println("\nThe filesystem MCP server gives Claude tools to:")
+	fmt.Println("  • read_file       — read the contents of a file")
+	fmt.Println("  • list_directory  — list files in a directory")
+	fmt.Println("  • search_files    — search for files by name/pattern")
+	fmt.Println("  • get_file_info   — get metadata about a file")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	// The filesystem MCP server takes directory paths as positional args.
+	// We give it the current working directory.
+	prompt := "What Go files are in the current directory? " +
+		"Use the filesystem MCP tools to list them, then read main.go and give me a one-sentence summary of what it does."
+
+	systemPrompt := "You are a helpful assistant with access to the local filesystem via MCP tools. Be concise."
+
+	opts := &sdk.ClaudeAgentOptions{
+		SystemPrompt: &systemPrompt,
+		MaxTurns:     5,
+		// Wire up the MCP filesystem server via npx
+		MCPServers: map[string]sdk.McpServerConfig{
+			"filesystem": {
+				"type":    "stdio",
+				"command": "npx",
+				"args": []any{
+					"-y",
+					"@modelcontextprotocol/server-filesystem",
+					cwd, // directories this server can access
+				},
+			},
+		},
+		// Allow the MCP tool names (prefixed with "mcp__filesystem__")
+		PermissionMode: sdk.PermissionModeBypassPermissions,
+		// Log any CLI stderr so we can see the MCP server starting up
+		Stderr: func(line string) {
+			if strings.Contains(line, "error") || strings.Contains(line, "Error") {
+				fmt.Printf("  [stderr] %s\n", line)
+			}
+		},
+	}
+
+	fmt.Printf("\n📤 Prompt: %s\n\n", prompt)
+	fmt.Println("📥 Response:")
+	fmt.Println(strings.Repeat("─", 40))
+
+	msgs, errc := sdk.Query(ctx, prompt, opts)
+
+	toolsUsed := []string{}
+	for msg := range msgs {
+		switch m := msg.(type) {
+		case sdk.AssistantMessage:
+			for _, block := range m.Content {
+				switch b := block.(type) {
+				case sdk.TextBlock:
+					fmt.Print(b.Text)
+				case sdk.ToolUseBlock:
+					toolsUsed = append(toolsUsed, b.Name)
+					fmt.Printf("\n🔧 [Calling MCP tool: %s]\n", b.Name)
+					// Show input summary
+					for k, v := range b.Input {
+						vStr := fmt.Sprintf("%v", v)
+						if len(vStr) > 80 {
+							vStr = vStr[:80] + "..."
+						}
+						fmt.Printf("   %s: %s\n", k, vStr)
+					}
+				case sdk.ToolResultBlock:
+					content := fmt.Sprintf("%v", b.Content)
+					if len(content) > 200 {
+						content = content[:200] + "..."
+					}
+					isErr := b.IsError != nil && *b.IsError
+					if isErr {
+						fmt.Printf("❌ [Tool error: %s]\n", content)
+					} else {
+						fmt.Printf("✅ [Tool result: %d chars]\n", len(fmt.Sprintf("%v", b.Content)))
+					}
+				}
+			}
+			fmt.Println()
+
+		case sdk.UserMessage:
+			// Tool results come back as user messages in some flows; skip printing
+		case sdk.ResultMessage:
+			fmt.Println(strings.Repeat("─", 40))
+			fmt.Printf("\n📊 Summary:\n")
+			fmt.Printf("   Turns:    %d\n", m.NumTurns)
+			fmt.Printf("   Duration: %dms\n", m.DurationMs)
+			if m.TotalCostUSD != nil {
+				fmt.Printf("   Cost:     $%.6f USD\n", *m.TotalCostUSD)
+			}
+			if len(toolsUsed) > 0 {
+				fmt.Printf("   MCP tools used: %s\n", strings.Join(toolsUsed, ", "))
+			}
+			if m.IsError {
+				fmt.Printf("   ⚠️  Error: %s\n", m.StopReason)
+			}
+
+		case sdk.SystemMessage:
+			// e.g. MCP connection status messages
+			if m.Subtype != "" {
+				fmt.Printf("ℹ️  [System: %s]\n", m.Subtype)
+			}
+
+		case sdk.RateLimitEvent:
+			fmt.Printf("⚠️  Rate limit: %s\n", m.RateLimitInfo.Status)
 		}
 	}
 
